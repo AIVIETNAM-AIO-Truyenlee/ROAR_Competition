@@ -1,0 +1,16 @@
+ROAR Simulation Racing, Fall 2026 - Team ISLAB_HCMUTE - instructions
+
+1. Packages
+   None extra. Only numpy is used, and it is already in the roar_competition environment.
+
+2. Run (official runner, unchanged)
+       conda activate roar_competition
+       cd competition_code
+       python competition_runner.py
+
+3. Files in competition_code/ (loaded from submission.py's folder)
+       submission.py                       entry point (RoarCompetitionSolution)
+       racing_core.py                      controller
+       lqr_table.npz, lqr_table_d0w0.npz   steering gains
+       configs/racing.json                 settings
+       racing_data/                        racing line data

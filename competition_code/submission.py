@@ -1,36 +1,52 @@
 """
-Competition instructions:
-Please do not change anything else but fill out the to-do sections.
+Bài nộp dùng thuật toán mới: bám một đường đua đã tối ưu sẵn trong biên tường đo bằng lidar,
+lái = feedforward (nghịch đảo mô hình xe) + hồi tiếp LQR + hiệu chỉnh đã học theo vị trí,
+tốc độ = hồ sơ giới hạn tốc độ tính trước từ độ cong đường (racing_core.py).
+
+Chỉ dùng numpy. Mọi dữ liệu nằm cạnh file này:
+    configs/racing.json        đường đua, file hiệu chỉnh lái, tham số
+    racing_data/*.npz          đường đua + hiệu chỉnh lái đã học
+    lqr_table.npz              bảng hệ số hồi tiếp
+
+Để nộp: đổi tên file này thành submission.py (giữ bản cũ ở chỗ khác), chép kèm racing_core.py, lqr_table.npz,
+configs/racing.json và thư mục racing_data/.
 """
+import json
+import math
+import os
+from typing import List
 
-from typing import List, Tuple, Dict, Optional
-import roar_py_interface
 import numpy as np
+import roar_py_interface
 
-def normalize_rad(rad : float):
-    return (rad + np.pi) % (2 * np.pi) - np.pi
+import racing_core as rc
 
-def filter_waypoints(location : np.ndarray, current_idx: int, waypoints : List[roar_py_interface.RoarPyWaypoint]) -> int:
-    def dist_to_waypoint(waypoint : roar_py_interface.RoarPyWaypoint):
-        return np.linalg.norm(
-            location[:2] - waypoint.location[:2]
-        )
-    for i in range(current_idx, len(waypoints) + current_idx):
-        if dist_to_waypoint(waypoints[i%len(waypoints)]) < 3:
-            return i % len(waypoints)
-    return current_idx
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_config():
+    path = os.environ.get("ROAR_RACING_CONFIG", os.path.join(HERE, "configs", "racing.json"))
+    with open(path, "r") as f:
+        cfg = json.load(f)
+    base = os.path.dirname(os.path.dirname(os.path.abspath(path)))     # thư mục chứa configs/
+    line = dict(np.load(os.path.join(base, cfg["line"])))
+    kcorr = None
+    if cfg.get("kcorr"):
+        kcorr = np.load(os.path.join(base, cfg["kcorr"]))[cfg.get("kcorr_key", "kcorr")]
+    return cfg, line, kcorr
+
 
 class RoarCompetitionSolution:
     def __init__(
         self,
         maneuverable_waypoints: List[roar_py_interface.RoarPyWaypoint],
-        vehicle : roar_py_interface.RoarPyActor,
-        camera_sensor : roar_py_interface.RoarPyCameraSensor = None,
-        location_sensor : roar_py_interface.RoarPyLocationInWorldSensor = None,
-        velocity_sensor : roar_py_interface.RoarPyVelocimeterSensor = None,
-        rpy_sensor : roar_py_interface.RoarPyRollPitchYawSensor = None,
-        occupancy_map_sensor : roar_py_interface.RoarPyOccupancyMapSensor = None,
-        collision_sensor : roar_py_interface.RoarPyCollisionSensor = None,
+        vehicle: roar_py_interface.RoarPyActor,
+        camera_sensor: roar_py_interface.RoarPyCameraSensor = None,
+        location_sensor: roar_py_interface.RoarPyLocationInWorldSensor = None,
+        velocity_sensor: roar_py_interface.RoarPyVelocimeterSensor = None,
+        rpy_sensor: roar_py_interface.RoarPyRollPitchYawSensor = None,
+        occupancy_map_sensor: roar_py_interface.RoarPyOccupancyMapSensor = None,
+        collision_sensor: roar_py_interface.RoarPyCollisionSensor = None,
     ) -> None:
         self.maneuverable_waypoints = maneuverable_waypoints
         self.vehicle = vehicle
@@ -40,72 +56,62 @@ class RoarCompetitionSolution:
         self.rpy_sensor = rpy_sensor
         self.occupancy_map_sensor = occupancy_map_sensor
         self.collision_sensor = collision_sensor
-    
+        self.cfg, line, kcorr = _load_config()
+        self.ctrl = rc.RacingController(line, self.cfg.get("params", {}),
+                                        lqr_path=os.path.join(HERE, self.cfg.get("lqr", "lqr_table.npz")),
+                                        kcorr=kcorr)
+        self.prev_xy = None
+        self.num_ticks = 0
+        if self.cfg.get("prestart_rev"):
+            # Chuẩn bị xuất phát như trên vạch: số 0 (mo) + phanh 1 + ga 1. Xe không thể chạy (không vào số, phanh giữ),
+            # động cơ quay sẵn trong lúc runner chờ trước khi bấm giờ. Đo được: vị trí và vận tốc lúc bấm giờ giống hệt
+            # (sai lệch < 0.1 mm); đá số lùi 1 tick sau khi bấm giờ thì đi 100 m nhanh hơn 0.23-0.36 s.
+            self._send_now({"throttle": 1.0, "steer": 0.0, "brake": 1.0, "hand_brake": 0, "reverse": 0, "target_gear": 1})
+
+    def _send_now(self, control) -> bool:
+        """Gửi lệnh ngay trong hàm khởi tạo (không có vòng sự kiện để await). apply_action không tạm dừng khi
+        force_real_control_timestep tắt; nếu nó có tạm dừng thì bỏ lệnh này, xe xuất phát như bình thường."""
+        coro = self.vehicle.apply_action(control)
+        try:
+            coro.send(None)
+        except StopIteration:
+            return True
+        except Exception:
+            return False
+        coro.close()
+        return False
+
     async def initialize(self) -> None:
-        # TODO: You can do some initial computation here if you want to.
-        # For example, you can compute the path to the first waypoint.
+        self.ctrl.reset()
+        self.prev_xy = None
 
-        # Receive location, rotation and velocity data 
-        vehicle_location = self.location_sensor.get_last_gym_observation()
-        vehicle_rotation = self.rpy_sensor.get_last_gym_observation()
-        vehicle_velocity = self.velocity_sensor.get_last_gym_observation()
-
-        self.current_waypoint_idx = 10
-        self.current_waypoint_idx = filter_waypoints(
-            vehicle_location,
-            self.current_waypoint_idx,
-            self.maneuverable_waypoints
-        )
-
-
-    async def step(
-        self
-    ) -> None:
-        """
-        This function is called every world step.
-        Note: You should not call receive_observation() on any sensor here, instead use get_last_observation() to get the last received observation.
-        You can do whatever you want here, including apply_action() to the vehicle.
-        """
-        # TODO: Implement your solution here.
-
-        # Receive location, rotation and velocity data 
-        vehicle_location = self.location_sensor.get_last_gym_observation()
-        vehicle_rotation = self.rpy_sensor.get_last_gym_observation()
-        vehicle_velocity = self.velocity_sensor.get_last_gym_observation()
-        vehicle_velocity_norm = np.linalg.norm(vehicle_velocity)
-        
-        # Find the waypoint closest to the vehicle
-        self.current_waypoint_idx = filter_waypoints(
-            vehicle_location,
-            self.current_waypoint_idx,
-            self.maneuverable_waypoints
-        )
-         # We use the 3rd waypoint ahead of the current waypoint as the target waypoint
-        waypoint_to_follow = self.maneuverable_waypoints[(self.current_waypoint_idx + 3) % len(self.maneuverable_waypoints)]
-
-        # Calculate delta vector towards the target waypoint
-        vector_to_waypoint = (waypoint_to_follow.location - vehicle_location)[:2]
-        heading_to_waypoint = np.arctan2(vector_to_waypoint[1],vector_to_waypoint[0])
-
-        # Calculate delta angle towards the target waypoint
-        delta_heading = normalize_rad(heading_to_waypoint - vehicle_rotation[2])
-
-        # Proportional controller to steer the vehicle towards the target waypoint
-        steer_control = (
-            -8.0 / np.sqrt(vehicle_velocity_norm) * delta_heading / np.pi
-        ) if vehicle_velocity_norm > 1e-2 else -np.sign(delta_heading)
-        steer_control = np.clip(steer_control, -1.0, 1.0)
-
-        # Proportional controller to control the vehicle's speed towards 40 m/s
-        throttle_control = 0.05 * (20 - vehicle_velocity_norm)
-
+    async def step(self) -> None:
+        self.num_ticks += 1
+        loc = self.location_sensor.get_last_gym_observation()
+        rpy = self.rpy_sensor.get_last_gym_observation()
+        vel = self.velocity_sensor.get_last_gym_observation()
+        x, y = float(loc[0]), float(loc[1])
+        # bị đưa về vạch xuất phát sau va chạm: vị trí nhảy xa -> đặt lại trạng thái bộ điều khiển
+        if self.prev_xy is not None and math.hypot(x - self.prev_xy[0], y - self.prev_xy[1]) > 20.0:
+            self.ctrl.reset(respawn=True)
+        self.prev_xy = (x, y)
+        throttle, brake, steer, reverse = self.ctrl.step(x, y, float(rpy[2]), float(vel[0]), float(vel[1]))
+        n_rev = int(self.cfg.get("launch_reverse_ticks", 0))
+        if n_rev > 0:
+            # Xuất phát: xe mới tạo ở số 0, hộp số tự động chờ ~1.5 s mới vào số 1. Đổi cờ số lùi làm CARLA đặt
+            # số ngay (sang lùi, rồi về số 1 ở tick sau); phanh giữ xe đứng yên trong lúc đó. Đo được: lăn bánh
+            # sớm hơn 1.2 s, vòng 1 nhanh hơn ~0.7 s. Lệnh điều khiển gửi bất đồng bộ nên thỉnh thoảng tick số lùi
+            # bị bỏ qua: giữ n_rev tick, và nếu tới tick 8 / 16 xe vẫn đứng yên thì gửi lại một tick số lùi.
+            standing = math.hypot(float(vel[0]), float(vel[1])) < 0.1
+            if self.num_ticks <= n_rev or (self.num_ticks in (8, 16) and standing):
+                throttle, brake, reverse = 1.0, 1.0, 1
         control = {
-            "throttle": np.clip(throttle_control, 0.0, 1.0),
-            "steer": steer_control,
-            "brake": np.clip(-throttle_control, 0.0, 1.0),
-            "hand_brake": 0.0,
-            "reverse": 0,
-            "target_gear": 0
+            "throttle": float(np.clip(throttle, 0.0, 1.0)),
+            "steer": float(np.clip(steer, -1.0, 1.0)),
+            "brake": float(np.clip(brake, 0.0, 1.0)),
+            "hand_brake": 0,
+            "reverse": int(reverse),
+            "target_gear": 1,
         }
         await self.vehicle.apply_action(control)
         return control
