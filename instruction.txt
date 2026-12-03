@@ -14,3 +14,9 @@ ROAR Simulation Racing, Fall 2026 - Team ISLAB_HCMUTE - instructions
        lqr_table.npz, lqr_table_d0w0.npz   steering gains
        configs/racing.json                 settings
        racing_data/                        racing line data
+
+4. Start procedure (the organisers replied by email on Dec 3, 2026 that both are allowed)
+   - Before the timer: the constructor sends one command (neutral, full brake, full throttle).
+     The car does not move before the timer starts: its position and speed are unchanged, to 0.1 mm.
+   - First tick after the timer: reverse=1 with full brake, so CARLA engages first gear at once.
+   To turn them off, set "prestart_rev": false and "launch_reverse_ticks": 0 in configs/racing.json.
