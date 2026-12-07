@@ -1,0 +1,1 @@
+{"line": "racing_data/line.npz", "kcorr": "racing_data/kcorr.npz", "kcorr_key": "kcorr", "lqr": "lqr_table.npz", "params": {"a_lat_max": 28.0, "brake_lat": 24, "brake_decel": 17, "brake_lat_zones": "5315:5500:40", "thr_min_zones": "5500:5590:1.0", "launch_blend": 60.0, "lqr2_file": "lqr_table_d0w0.npz", "lqr2_zones": "5250:60:1"}, "launch_reverse_ticks": 2, "prestart_rev": false}
